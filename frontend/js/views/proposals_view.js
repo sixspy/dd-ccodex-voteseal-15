@@ -58,6 +58,10 @@ window.VSProposals = {
       <h2>提案详情 {{ detail.code }}</h2>
       <p>{{ detail.body }}</p>
       <p>调用摘要：{{ detail.calldata_digest }} · 快照 {{ detail.snapshot_id }}</p>
+      <p>
+        时锁状态：<span class="tag" :class="detail.status==='queued'?'ok':''">{{ detail.status }}</span>
+        <span class="msg">同提案入队只许一笔正式时锁；被拒的会话不改变本状态。</span>
+      </p>
     </div>
   </div>`
 };

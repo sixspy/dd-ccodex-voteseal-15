@@ -18,6 +18,25 @@ class LockBody(BaseModel):
     reason: str = ""
 
 
+def session_holder(user: dict) -> str:
+    """会话级持锁标识：用户名#会话令牌前缀。
+
+    只用用户名会让同账号的两路会话互相认作「已持有」，
+    资源闸就在同账号并发下空转。
+    """
+    token = str(user.get("token") or "")
+    return f"{user['username']}#{token[:8] or 'anon'}"
+
+
+def enqueue_key(proposal_id: int) -> str:
+    return f"timelock-enqueue:{proposal_id}"
+
+
+def release_enqueue_gate(conn, proposal_id: int) -> None:
+    """正式时锁离开活跃态时，同事务摘除入队资源闸，保持两表同册。"""
+    conn.execute("DELETE FROM resource_locks WHERE resource_key=?", (enqueue_key(proposal_id),))
+
+
 def try_acquire(conn, resource_key: str, holder: str, reason: str = "") -> bool:
     existing = conn.execute(
         "SELECT * FROM resource_locks WHERE resource_key=?", (resource_key,)

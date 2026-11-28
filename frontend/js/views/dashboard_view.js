@@ -21,8 +21,21 @@ window.VSDashboard = {
         '可执行': d.timelock_ready,
         '执行回执': d.receipts,
         '否决': d.vetoes,
-        '争用锁': d.open_locks
+        '争用锁': d.open_locks,
+        '入队争用痕': d.enqueue_contention
       }" :key="k"><div class="k">{{ k }}</div><div class="v">{{ v }}</div></div>
+    </div>
+    <div class="panel" v-if="d">
+      <h2>排队抢锁对账（正式表 × 资源闸）</h2>
+      <div class="grid-cards">
+        <div class="stat"><div class="k">同提案双行</div><div class="v">{{ d.timelock_duplicates }}</div></div>
+        <div class="stat"><div class="k">缺资源闸</div><div class="v">{{ d.gates_missing }}</div></div>
+        <div class="stat"><div class="k">孤儿资源闸</div><div class="v">{{ d.orphan_gates }}</div></div>
+        <div class="stat"><div class="k">落败留痕</div><div class="v">{{ d.enqueue_contention }}</div></div>
+      </div>
+      <p class="msg" :class="d.timelock_duplicates||d.enqueue_gate_gap?'err':'ok'">
+        同提案仅一笔正式时锁；落败会话零正式，仅留争用痕。
+      </p>
     </div>
     <div class="panel" v-if="d">
       <h2>骨架</h2>

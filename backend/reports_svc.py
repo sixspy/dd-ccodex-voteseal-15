@@ -4,7 +4,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends
 
 from auth import current_user
-from db import connect
+from db import connect, timelock_integrity
 
 router = APIRouter(prefix="/api/reports", tags=["reports"])
 
@@ -47,6 +47,14 @@ def timelock_waterline(user=Depends(current_user)):
             "SELECT COUNT(*) c FROM timelock_queue "
             "WHERE status='queued' AND eta_at <= strftime('%s','now')"
         ).fetchone()["c"]
+        integrity = timelock_integrity(conn)
+        contention = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT proposal_id, lock_key, COUNT(*) c FROM enqueue_contention "
+                "GROUP BY proposal_id, lock_key ORDER BY proposal_id"
+            ).fetchall()
+        ]
         return {
             "by_status": [
                 {
@@ -58,6 +66,10 @@ def timelock_waterline(user=Depends(current_user)):
                 for r in rows
             ],
             "queued_past_eta": overdue_ready,
+            "duplicate_proposals": integrity["duplicate_proposals"],
+            "gates_missing": integrity["gates_missing"],
+            "orphan_gates": integrity["orphan_gates"],
+            "contention": contention,
         }
 
 

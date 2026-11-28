@@ -46,6 +46,7 @@ window.VSCouncils = {
           </tbody>
         </table>
       </div>
+      <p class="msg">本议事会时锁秒数决定入队后的 ETA；同提案入队互斥按提案号收窄，不锁定整张队列。</p>
     </div>
   </div>`
 };

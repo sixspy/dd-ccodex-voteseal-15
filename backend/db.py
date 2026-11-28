@@ -5,6 +5,7 @@ import json
 import os
 import sqlite3
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 from models import DOMAIN, PRODUCT_NAME, SKELETON, SUB_DIRECTION, USERS
@@ -29,6 +30,78 @@ def connect() -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys=ON")
     return conn
+
+
+@contextmanager
+def tx_immediate(timeout: float = 10.0):
+    """以 BEGIN IMMEDIATE 起写事务：入口先拿写锁，再读判再写。
+
+    缺此闸时「先 SELECT 判、后 INSERT 写」会被两路会话同时穿过，
+    正式时锁表出现同提案双行。事务内异常一律回滚，不留下半笔正式行。
+    """
+    DATA.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(
+        DB_PATH, check_same_thread=False, timeout=timeout, isolation_level=None
+    )
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            raise
+    finally:
+        conn.close()
+
+
+def timelock_integrity(conn: sqlite3.Connection) -> dict:
+    """正式时锁表与资源闸的对账结果（跨表可核）。
+
+    - ``duplicate_proposals``：同提案活跃正式时锁超过一笔
+    - ``gates_missing``：有活跃正式行、却无对应入队资源闸
+    - ``orphan_gates``：持有入队资源闸、却无活跃正式行
+    """
+    duplicates = [
+        {"proposal_id": r["proposal_id"], "count": r["c"]}
+        for r in conn.execute(
+            "SELECT proposal_id, COUNT(*) c FROM timelock_queue "
+            "WHERE status IN ('queued','ready') GROUP BY proposal_id HAVING COUNT(*) > 1 "
+            "ORDER BY proposal_id"
+        ).fetchall()
+    ]
+    gates = {
+        r["resource_key"]: r["holder"]
+        for r in conn.execute(
+            "SELECT resource_key, holder FROM resource_locks "
+            "WHERE resource_key LIKE 'timelock-enqueue:%'"
+        ).fetchall()
+    }
+    active = conn.execute(
+        "SELECT id, code, proposal_id FROM timelock_queue "
+        "WHERE status IN ('queued','ready') ORDER BY id"
+    ).fetchall()
+    missing = [
+        {"queue_id": r["id"], "code": r["code"], "proposal_id": r["proposal_id"]}
+        for r in active
+        if f"timelock-enqueue:{r['proposal_id']}" not in gates
+    ]
+    active_pids = {r["proposal_id"] for r in active}
+    orphan = []
+    for key, holder in gates.items():
+        tail = key.rsplit(":", 1)[-1]
+        pid = int(tail) if tail.isdigit() else None
+        if pid not in active_pids:
+            orphan.append({"lock": key, "holder": holder})
+    return {
+        "duplicate_proposals": duplicates,
+        "gates_missing": missing,
+        "orphan_gates": orphan,
+    }
 
 
 SCHEMA = """
@@ -145,6 +218,16 @@ CREATE TABLE IF NOT EXISTS resource_locks(
   resource_key TEXT UNIQUE NOT NULL,
   holder TEXT NOT NULL,
   reason TEXT NOT NULL,
+  created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS enqueue_contention(
+  id INTEGER PRIMARY KEY,
+  attempt_code TEXT NOT NULL,
+  proposal_id INTEGER NOT NULL REFERENCES proposals(id),
+  lock_key TEXT NOT NULL,
+  actor TEXT NOT NULL,
+  holder TEXT NOT NULL DEFAULT '',
+  detail TEXT NOT NULL DEFAULT '',
   created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS audit_logs(
@@ -298,6 +381,18 @@ def seed(conn: sqlite3.Connection) -> None:
                 row.get("note", ""),
             ),
         )
+        # 种子内的活跃正式行同样要有入队资源闸，保证两张表冷启动即同册可核
+        if row["status"] in ("queued", "ready"):
+            conn.execute(
+                "INSERT OR IGNORE INTO resource_locks(resource_key,holder,reason,created_at) "
+                "VALUES(?,?,?,?)",
+                (
+                    f"timelock-enqueue:{row['proposal_id']}",
+                    "seed#00000000",
+                    "seed",
+                    _t(row.get("queued_at", anchor)),
+                ),
+            )
     for row in _load_json("execution_receipts.json"):
         conn.execute(
             "INSERT INTO execution_receipts(code,proposal_id,queue_id,status,tx_digest,executed_by,created_at,note) "
@@ -344,7 +439,50 @@ def seed(conn: sqlite3.Connection) -> None:
 def init_db() -> None:
     with connect() as conn:
         conn.executescript(SCHEMA)
+        _ensure_enqueue_index(conn)
         seed(conn)
+        _backfill_enqueue_gates(conn)
+
+
+def _backfill_enqueue_gates(conn: sqlite3.Connection) -> None:
+    """把缺资源闸的既有活跃正式行补齐，令两张表在任何存量库上都同册可核。
+
+    只补缺、不覆盖已有闸；holder 明确记为迁移批，便于值班追溯。
+    """
+    missing = conn.execute(
+        "SELECT q.proposal_id, q.queued_at FROM timelock_queue q "
+        "LEFT JOIN resource_locks l ON l.resource_key='timelock-enqueue:'||q.proposal_id "
+        "WHERE q.status IN ('queued','ready') AND l.id IS NULL"
+    ).fetchall()
+    for row in missing:
+        conn.execute(
+            "INSERT OR IGNORE INTO resource_locks(resource_key,holder,reason,created_at) "
+            "VALUES(?,?,?,?)",
+            (
+                f"timelock-enqueue:{row['proposal_id']}",
+                "migration#00000000",
+                "backfill",
+                row["queued_at"],
+            ),
+        )
+    if missing:
+        conn.commit()
+
+
+def _ensure_enqueue_index(conn: sqlite3.Connection) -> None:
+    """同提案只许一笔活跃正式时锁的库级兜底。
+
+    历史库若已带双行，建索引会失败；此时不阻断启动，由
+    ``timelock_integrity`` 把脏数据点名报出，而非掩盖。
+    """
+    try:
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_timelock_active "
+            "ON timelock_queue(proposal_id) WHERE status IN ('queued','ready')"
+        )
+        conn.commit()
+    except sqlite3.IntegrityError:
+        conn.rollback()
 
 
 def row_to_dict(row: sqlite3.Row | None):

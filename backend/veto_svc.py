@@ -7,7 +7,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from auth import current_user, require_roles
-from db import audit, connect, row_to_dict, rows_to_list
+from db import audit, connect, row_to_dict, rows_to_list, tx_immediate
+from locks import release_enqueue_gate
 from policies import assert_proposal_status, assert_queue_status
 
 router = APIRouter(prefix="/api/veto", tags=["veto"])
@@ -28,7 +29,7 @@ def list_vetoes(user=Depends(current_user)):
 
 @router.post("")
 def veto(body: VetoIn, user=Depends(require_roles("admin", "guardian"))):
-    with connect() as conn:
+    with tx_immediate() as conn:
         prop = conn.execute("SELECT * FROM proposals WHERE id=?", (body.proposal_id,)).fetchone()
         assert_proposal_status(prop, "passed", "queued", "voting")
         if body.queue_id is not None:
@@ -38,11 +39,13 @@ def veto(body: VetoIn, user=Depends(require_roles("admin", "guardian"))):
                 raise HTTPException(409, "时锁与提案不匹配")
             conn.execute("UPDATE timelock_queue SET status='vetoed' WHERE id=?", (body.queue_id,))
         conn.execute("UPDATE proposals SET status='vetoed' WHERE id=?", (body.proposal_id,))
+        # 正式行离开活跃态：同事务摘除入队资源闸，两表同册
+        release_enqueue_gate(conn, body.proposal_id)
         conn.execute(
             "INSERT INTO veto_records(code,proposal_id,queue_id,guardian,reason,created_at) "
             "VALUES(?,?,?,?,?,?)",
             (body.code, body.proposal_id, body.queue_id, user["username"], body.reason, time.time()),
         )
         audit(conn, user["username"], "veto.create", body.code, body.reason)
-        conn.commit()
+    with connect() as conn:
         return row_to_dict(conn.execute("SELECT * FROM veto_records WHERE code=?", (body.code,)).fetchone())
